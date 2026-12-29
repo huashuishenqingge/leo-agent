@@ -10,10 +10,11 @@ import React, {
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
-import { Box, Text, useApp, useInput, useStdout } from "ink";
+import { Box, Text, useApp, useInput, useStdin, useStdout } from "ink";
 
 import { TuiClient } from "./client";
 import {
@@ -30,7 +31,7 @@ import { describeApproval, describeToolCall } from "./activity";
 import { makeTranslator } from "./i18n";
 import { checkpointLine, pickCheckpoint } from "./checkpoints";
 import { clarifyReserve, maskSecret } from "./clarify";
-import { removeLastCodePoint } from "./editing";
+import { editComposer, removeLastCodePoint } from "./editing";
 import {
   filterSkills,
   isSelectableSkill,
@@ -250,7 +251,20 @@ export function App({
   });
   const width = size.columns;
   const [rows, setRows] = useState<Row[]>(() => feedRows(initialFeed));
-  const [input, setInput] = useState("");
+  const [{ text: input, cursor }, edit] = useReducer(editComposer, { text: "", cursor: 0 });
+  // Ink 6 reports both terminal Backspace (DEL) and forward Delete (CSI 3~)
+  // as key.delete. Remember which one arrived before useInput decodes it.
+  const { internal_eventEmitter } = useStdin();
+  const terminalBackspace = useRef(false);
+  useEffect(() => {
+    const remember = (raw: string) => {
+      terminalBackspace.current = raw === "\x7f";
+    };
+    internal_eventEmitter.prependListener("input", remember);
+    return () => {
+      internal_eventEmitter.off("input", remember);
+    };
+  }, [internal_eventEmitter]);
   const [busy, setBusy] = useState(false);
   const [startedAt, setStartedAt] = useState(0);
   const [now, setNow] = useState(Date.now());
@@ -673,9 +687,9 @@ export function App({
     if (completionMode === "path") {
       const lastToken = input.split(/\s+/).pop() || "";
       const cut = input.lastIndexOf(lastToken);
-      setInput(input.slice(0, cut) + (item.insert || item.name));
+      edit({ replace: input.slice(0, cut) + (item.insert || item.name) });
     } else {
-      setInput(item.insert || `/${item.name} `);
+      edit({ replace: item.insert || `/${item.name} ` });
     }
     setCompletions([]);
     setCompletionMode(null);
@@ -787,7 +801,7 @@ export function App({
     if (!text) return;
     history.current = [...history.current, text].slice(-100);
     historyIndex.current = -1;
-    setInput("");
+    edit({ replace: "" });
     setCompletions([]);
     setCompletionMode(null);
 
@@ -1536,7 +1550,7 @@ export function App({
           return;
         }
         setSkillsHub(null);
-        setInput(skillInsertText(target));
+        edit({ replace: skillInsertText(target) });
         return;
       }
       if (chunk && !key.ctrl && !key.meta && !key.tab) {
@@ -1663,7 +1677,7 @@ export function App({
     }
     if (key.return) {
       if (key.shift) {
-        setInput((value) => `${value}\n`);
+        edit({ insert: "\n" });
         return;
       }
       void submit();
@@ -1687,7 +1701,7 @@ export function App({
             ? history.current.length - 1
             : Math.max(0, historyIndex.current - 1);
         historyIndex.current = next;
-        setInput(history.current[next]);
+        edit({ replace: history.current[next] });
       }
       return;
     }
@@ -1700,28 +1714,32 @@ export function App({
         const next = historyIndex.current + 1;
         if (next >= history.current.length) {
           historyIndex.current = -1;
-          setInput("");
+          edit({ replace: "" });
         } else {
           historyIndex.current = next;
-          setInput(history.current[next]);
+          edit({ replace: history.current[next] });
         }
       }
       return;
     }
+    if (key.leftArrow || key.rightArrow) {
+      edit(key.leftArrow ? "left" : "right");
+      return;
+    }
     if (key.backspace || key.delete) {
-      setInput((value) => removeLastCodePoint(value));
+      edit(key.backspace || terminalBackspace.current ? "backspace" : "delete");
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "u") {
-      setInput("");
+      edit({ replace: "" });
       return;
     }
     if (key.ctrl && chunk.toLowerCase() === "w") {
-      setInput((value) => value.replace(/\s*\S+\s*$/, ""));
+      edit("deleteWord");
       return;
     }
     if (chunk && !key.ctrl && !key.meta) {
-      setInput((value) => value + chunk);
+      edit({ insert: chunk });
     }
   });
 
@@ -2218,8 +2236,9 @@ export function App({
       <Box>
         <Text color={palette.primary}>{busy ? "… " : "› "}</Text>
         <Text wrap="wrap">
-          {input}
+          {input.slice(0, cursor)}
           <Text color={palette.accent}>▌</Text>
+          {input.slice(cursor)}
         </Text>
         {!input ? (
           <Text color={palette.muted}> {tr("ink.composer.placeholder")}</Text>
